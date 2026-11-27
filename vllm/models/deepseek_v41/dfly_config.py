@@ -133,9 +133,7 @@ def derive_dfly_config(
 
 
 class DeepseekV41DFlySpeculatorConfig(DFlySpeculatorConfig):
-    speculator_class = (
-        "vllm.models.deepseek_v41.nvidia.dfly_speculator.DeepseekV41DFlySpeculator"
-    )
+    speculator_class = "vllm.models.deepseek_v41.DeepseekV41DFlySpeculator"
 
     @classmethod
     def default_model(cls, spec):
@@ -194,11 +192,16 @@ class DeepseekV41DFlySpeculatorConfig(DFlySpeculatorConfig):
 
     @classmethod
     def apply_options(cls, spec):
-        if (
-            not current_platform.is_cuda()
-            or not current_platform.is_device_capability_family(90)
+        if not (
+            current_platform.is_rocm()
+            or (
+                current_platform.is_cuda()
+                and current_platform.is_device_capability_family(90)
+            )
         ):
-            raise NotImplementedError("DeepSeek-V4.1 DFly2 requires NVIDIA SM90")
+            raise NotImplementedError(
+                "DeepSeek-V4.1 DFly2 requires NVIDIA SM90 or ROCm"
+            )
         if spec.kv_cache_dtype not in (None, "auto", "fp8_ds_mla"):
             raise ValueError("DFly2 requires the target's fp8_ds_mla KV layout")
         if spec.attention_backend is not None:

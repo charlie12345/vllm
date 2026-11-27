@@ -784,7 +784,7 @@ _SPECULATIVE_DECODING_MODELS = {
     "HYV4MTPModel": ("vllm.models.hy_v4", "HYV4MTP"),
     "HYV4DFlyModel": ("vllm.models.hy_v4", "HYV4DFlyForCausalLM"),
     "DFlyDeepseekV41DraftModel": (
-        "vllm.models.deepseek_v41.nvidia.dfly",
+        "vllm.models.deepseek_v41",
         "DFlyDeepseekV41DraftModel",
     ),
     "KimiK3MTPModel": ("vllm.models.kimi_k3", "KimiK3MTP"),
