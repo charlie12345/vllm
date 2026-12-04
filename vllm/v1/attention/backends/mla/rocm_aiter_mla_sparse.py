@@ -606,6 +606,10 @@ class ROCMAiterMLASparseBackend(AttentionBackend):
 
         return on_mi3xx()
 
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+        return True
+
 
 # Indexer writes per shared top-k buffer, in layer construction order.
 _INDEX_EPOCHS: dict[int, int] = {}
@@ -650,6 +654,36 @@ class ROCMAiterMLASparseMetadataBuilder(
 ):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     metadata_cls = ROCMAiterMLASparseMetadata
+
+    @classmethod
+    def get_cudagraph_support(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: AttentionSpec,
+    ) -> AttentionCGSupport:
+        spec_cfg = vllm_config.speculative_config
+        if (
+            spec_cfg is not None
+            and spec_cfg.enable_adaptive_verification
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
+        ):
+            return AttentionCGSupport.ALWAYS
+        return cls._cudagraph_support
+
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: AttentionSpec,
+    ) -> int | None:
+        spec_cfg = vllm_config.speculative_config
+        if (
+            spec_cfg is not None
+            and spec_cfg.enable_adaptive_verification
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
+        ):
+            return 1 + vllm_config.num_speculative_tokens
+        return None
 
     def __init__(
         self,
@@ -841,9 +875,30 @@ class ROCMAiterMLASparseMetadataBuilder(
             )
         self._prev_req_extent = new_req_extent
         self._prev_indices_extent = new_indices_extent
-        self.req_id_per_token_buffer[:new_req_extent].copy_(
-            np_to_pinned_tensor(req_id_per_token), non_blocking=True
+        spec_cfg = self.vllm_config.speculative_config
+        use_gpu_req_id = (
+            spec_cfg is not None
+            and spec_cfg.enable_adaptive_verification
+            and num_prefills == 0
+            and not dcp
         )
+        if use_gpu_req_id and new_req_extent > 0:
+            # Adaptive verification trims per-request query lengths on device;
+            # derive req_id_per_token purely from GPU query_start_loc (zero sync).
+            q_end = common_attn_metadata.query_start_loc[1 : num_reqs + 1]
+            row_ids = torch.arange(
+                new_req_extent, device=self.device, dtype=torch.int32
+            )
+            req_ids_gpu = (
+                (row_ids[:, None] >= q_end[None, :])
+                .sum(dim=1, dtype=torch.int32)
+                .clamp(max=max(0, num_reqs - 1))
+            )
+            self.req_id_per_token_buffer[:new_req_extent].copy_(req_ids_gpu)
+        else:
+            self.req_id_per_token_buffer[:new_req_extent].copy_(
+                np_to_pinned_tensor(req_id_per_token), non_blocking=True
+            )
         if not dcp:
             query_start_loc = common_attn_metadata.query_start_loc[: num_reqs + 1]
             seq_lens = common_attn_metadata.seq_lens[:num_reqs]

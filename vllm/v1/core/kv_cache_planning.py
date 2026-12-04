@@ -240,6 +240,51 @@ def unify_kv_cache_spec_page_size(
         # All layers have the same page size, no need to unify.
         return layer_configs
 
+    # MLA layers cannot be padded to a larger non-divisible page size. When
+    # combining MLA layers with a larger non-MLA attention layer (e.g. a GQA
+    # EAGLE-3 draft layer on a hybrid KDA+MLA target), shrink the non-MLA
+    # attention layer's block_size to a 16-aligned divisor that fits within
+    # the MLA page size so it can be padded up cleanly instead.
+    mla_page_sizes = [
+        layer.spec.page_size_bytes
+        for layer in layer_configs.values()
+        if isinstance(layer.spec, MLAAttentionSpec)
+    ]
+    if mla_page_sizes:
+        max_mla_page_size = max(mla_page_sizes)
+        adjusted: dict[str, KVCacheLayerConfig] = {}
+        for layer_name, layer_config in layer_configs.items():
+            layer_spec = layer_config.spec
+            if (
+                isinstance(layer_spec, AttentionSpec)
+                and not isinstance(layer_spec, MLAAttentionSpec)
+                and layer_spec.page_size_bytes > max_mla_page_size
+                and layer_spec.page_size_bytes % max_mla_page_size != 0
+            ):
+                per_token = layer_spec.unpadded_page_size_bytes // layer_spec.block_size
+                max_bs = max_mla_page_size // per_token
+                new_bs = _largest_divisor_at_most(layer_spec.block_size, max_bs)
+                if new_bs >= 16 and new_bs % 16 == 0:
+                    logger.info(
+                        "Shrinking non-MLA layer %s block_size from %d to %d "
+                        "to align with MLA page size (%d bytes).",
+                        layer_name,
+                        layer_spec.block_size,
+                        new_bs,
+                        max_mla_page_size,
+                    )
+                    layer_config = replace(
+                        layer_config,
+                        spec=replace(
+                            layer_spec, block_size=new_bs, page_size_padded=None
+                        ),
+                    )
+            adjusted[layer_name] = layer_config
+        layer_configs = adjusted
+        page_sizes = {layer.spec.page_size_bytes for layer in layer_configs.values()}
+        if len(page_sizes) <= 1:
+            return layer_configs
+
     max_page_size = max(page_sizes)
     new_layer_configs = {}
     for layer_name, layer_config in layer_configs.items():

@@ -9,6 +9,7 @@ vLLM's parallel linear layers, MLA kernel, KDA kernel and fused MoE loader.
 """
 
 import copy
+import os
 from collections.abc import Callable, Iterable
 from math import lcm
 from typing import TypeGuard
@@ -97,7 +98,13 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
-from .interfaces import HasInnerState, IsHybrid, SupportsPP
+from .interfaces import (
+    EagleModelMixin,
+    HasInnerState,
+    IsHybrid,
+    SupportsEagle3,
+    SupportsPP,
+)
 from .utils import (
     PPMissingLayer,
     WeightsMapper,
@@ -475,6 +482,7 @@ class BailingMoeV3MLAAttention(nn.Module):
         layer_id: int = 0,
         prefix: str = "attention",
         cache_config: CacheConfig | None = None,
+        non_causal_multi_token_decode: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -621,6 +629,7 @@ class BailingMoeV3MLAAttention(nn.Module):
             cache_config,
             quant_config,
             prefix,
+            non_causal_multi_token_decode=non_causal_multi_token_decode,
         )
 
     def forward(self, hidden_states: torch.Tensor, positions: torch.Tensor):
@@ -1370,7 +1379,7 @@ class BailingMoeV3DecoderLayer(nn.Module):
         "inputs_embeds": 0,
     }
 )
-class BailingMoeV3Model(nn.Module):
+class BailingMoeV3Model(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -1387,6 +1396,12 @@ class BailingMoeV3Model(nn.Module):
         self.vocab_size = config.vocab_size
         self.embed_dim = config.hidden_size
         self.num_layers = config.num_hidden_layers
+        self.aux_hidden_state_layers: tuple[int, ...] = ()
+        self._strix_eagle3_dump_layers: tuple[int, ...] = (
+            (2, self.num_layers // 2, self.num_layers - 3)
+            if os.environ.get("VLLM_STRIX_EAGLE3_DUMP_DIR", "").strip()
+            else ()
+        )
 
         if get_pp_group().is_first_rank:
             self.word_embeddings = VocabParallelEmbedding(
@@ -1444,17 +1459,38 @@ class BailingMoeV3Model(nn.Module):
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
 
-        for layer in self.layers[self.start_layer : self.end_layer]:
+        aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
+        dump_aux: list[torch.Tensor] = []
+        dump_layers = self._strix_eagle3_dump_layers
+        for layer_idx, layer in enumerate(
+            self.layers[self.start_layer : self.end_layer],
+            start=self.start_layer,
+        ):
             hidden_states, residual = layer(hidden_states, positions, residual)
+            self._maybe_add_hidden_state(
+                aux_hidden_states, layer_idx + 1, hidden_states, residual
+            )
+            if dump_layers and (layer_idx + 1) in dump_layers:
+                dump_aux.append(
+                    hidden_states if residual is None else hidden_states + residual
+                )
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(
-                {"hidden_states": hidden_states, "residual": residual}
+                {
+                    "hidden_states": hidden_states,
+                    "residual": residual,
+                    **self.pack_local_aux_hidden_states(aux_hidden_states),
+                }
             )
         if residual is not None:
             hidden_states, _ = self.norm(hidden_states, residual)
         else:
             hidden_states = self.norm(hidden_states)
+        if aux_hidden_states:
+            return hidden_states, aux_hidden_states
+        if dump_aux:
+            return hidden_states, dump_aux
         return hidden_states
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
@@ -1467,7 +1503,9 @@ class BailingMoeV3Model(nn.Module):
         )
 
 
-class BailingMoeV3ForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
+class BailingMoeV3ForCausalLM(
+    nn.Module, HasInnerState, IsHybrid, SupportsPP, SupportsEagle3
+):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_substr={".attention.": ".self_attn."},
         orig_to_new_prefix={"attention.": "self_attn."},
@@ -1509,8 +1547,19 @@ class BailingMoeV3ForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
-        return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        out = self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+        if (
+            self.model._strix_eagle3_dump_layers
+            and isinstance(out, tuple)
+            and not self.model.aux_hidden_state_layers
+        ):
+            hidden_states, dump_aux = out
+            from vllm_strix.eagle3_dump import maybe_dump_hidden_states
+
+            maybe_dump_hidden_states(input_ids, positions, hidden_states, dump_aux)
+            return hidden_states
+        return out
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.logits_processor(self.lm_head, hidden_states)

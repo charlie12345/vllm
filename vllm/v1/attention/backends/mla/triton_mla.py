@@ -109,7 +109,24 @@ class TritonMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
         _non_causal_multi_token_dcp_validated()
     )
 
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(
+        cls,
+        vllm_config,
+        kv_cache_spec,
+    ) -> int | None:
+        del kv_cache_spec
+        if vllm_config.parallel_config.decode_context_parallel_size != 1:
+            return None
+        return max_decode_query_len(vllm_config)
+
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        if (
+            vllm_config.parallel_config.decode_context_parallel_size == 1
+            and vllm_config.speculative_config is not None
+            and vllm_config.speculative_config.enable_adaptive_verification
+        ):
+            self.query_len_support = QueryLenSupport.VARLEN  # type: ignore[misc]
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         # DCP local sequence lengths are not advanced between draft steps.
         self.supports_draft_decode_metadata_update = self.dcp_world_size == 1
@@ -188,6 +205,12 @@ class TritonMLABackend(MLACommonBackend):
         # DSpark non-causal blocks are flattened to single-token decode rows in
         # TritonMLAImpl.forward_mqa (decode_attention_fwd has no causal flag /
         # no intra-block masking). Enables the non-causal AMD MLA path.
+        return True
+
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+        # forward_mqa derives per-row request indices and causal KV extents
+        # directly from device-side query_start_loc and seq_lens.
         return True
 
 
@@ -404,31 +427,55 @@ class TritonMLAImpl(MLACommonImpl[MLACommonMetadata]):
         seq_lens = attn_metadata.decode.seq_lens
         # decode_attention_fwd has no causal flag: it launches one program per
         # row of q and reads that row's KV extent from seq_lens, so intra-block
-        # causality is expressed as per-row extents. Deriving query_len from the
-        # tensors the kernel indexes keeps the three row counts in step.
+        # causality is expressed as per-row extents.
         num_decodes = seq_lens.shape[0]
-        query_len, remainder = divmod(B, num_decodes) if num_decodes else (1, 0)
-        assert remainder == 0, (
-            f"non-uniform decode block: {B} query rows over {num_decodes} requests"
-        )
-        if query_len > 1:
-            block_table = block_table.repeat_interleave(query_len, dim=0)
+        q_start = attn_metadata.query_start_loc
+        if (
+            self.dcp_world_size == 1
+            and num_decodes > 0
+            and q_start is not None
+            and (B != num_decodes or attn_metadata.max_query_len > 1)
+        ):
+            # Variable-length or multi-token decode (including adaptive
+            # verification where per-request query lengths are trimmed on
+            # device). Map every query row to its owning request purely on GPU.
+            q_end_by_req = q_start[1 : num_decodes + 1]
+            row_ids = torch.arange(
+                B, device=seq_lens.device, dtype=q_end_by_req.dtype
+            )
+            req_idx = (row_ids.unsqueeze(1) >= q_end_by_req.unsqueeze(0)).sum(dim=1)
+            valid = req_idx < num_decodes
+            req_idx_safe = req_idx.clamp(max=num_decodes - 1)
+            block_table = block_table.index_select(0, req_idx_safe)
+            req_seq_lens = seq_lens.index_select(0, req_idx_safe)
             if attn_metadata.causal:
-                # Per-row extents are offsets off the global sequence length;
-                # under DCP seq_lens is this rank's local slice instead.
-                assert self.dcp_world_size == 1, (
-                    "causal multi-token decode is not supported with DCP"
-                )
-                # Row t attends the prefix plus block tokens 0..t. Clamp holds
-                # padding rows at extent 0; the kernel skips them either way
-                # (split_kv_end == split_kv_start).
-                offsets = torch.arange(
-                    1 - query_len, 1, device=seq_lens.device, dtype=seq_lens.dtype
-                )
-                seq_lens = (seq_lens.unsqueeze(1) + offsets).flatten().clamp(min=0)
+                row_q_end = q_end_by_req.index_select(0, req_idx_safe)
+                row_seq_lens = (req_seq_lens - row_q_end + 1 + row_ids).clamp(min=0)
+                seq_lens = torch.where(valid, row_seq_lens, 0)
             else:
-                # Non-causal draft block: every row has the same KV extent.
-                seq_lens = seq_lens.repeat_interleave(query_len)
+                seq_lens = torch.where(valid, req_seq_lens, 0)
+        else:
+            query_len, remainder = divmod(B, num_decodes) if num_decodes else (1, 0)
+            assert remainder == 0, (
+                f"non-uniform decode block: {B} query rows over {num_decodes} requests"
+            )
+            if query_len > 1:
+                block_table = block_table.repeat_interleave(query_len, dim=0)
+                if attn_metadata.causal:
+                    assert self.dcp_world_size == 1, (
+                        "causal multi-token decode is not supported with DCP"
+                    )
+                    offsets = torch.arange(
+                        1 - query_len,
+                        1,
+                        device=seq_lens.device,
+                        dtype=seq_lens.dtype,
+                    )
+                    seq_lens = (
+                        (seq_lens.unsqueeze(1) + offsets).flatten().clamp(min=0)
+                    )
+                else:
+                    seq_lens = seq_lens.repeat_interleave(query_len)
 
         # Run MQA — always pass layer scales. When KV cache is
         # BF16 the kernel's `if dtype.is_fp8()` check is a no-op.

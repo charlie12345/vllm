@@ -225,10 +225,13 @@ class DeepseekV32IndexerBackend(AttentionBackend):
     @classmethod
     def supports_device_cpu_query_lens_mismatch(cls) -> bool:
         # Only the varlen paged MQA logits kernel takes per-request query
-        # lengths from device tensors natively. Hopper can instead flatten each
-        # query into a single-token row using device-built metadata.
-        return _supports_varlen_paged_mqa_logits() or (
-            _supports_flattened_device_query_lens()
+        # lengths from device tensors natively. Hopper (and ROCm via flattened
+        # per-token rows) can instead flatten each query into a single-token row
+        # using device-built metadata.
+        return (
+            current_platform.is_rocm()
+            or _supports_varlen_paged_mqa_logits()
+            or _supports_flattened_device_query_lens()
         )
 
     @staticmethod

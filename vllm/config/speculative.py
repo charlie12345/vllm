@@ -814,6 +814,21 @@ class SpeculativeConfig:
             ):
                 hf_config.dspark_target_layer_ids = hf_config.target_layer_ids
             return hf_config
+        dspark_cfg = getattr(hf_config, "dspark_config", None)
+        if isinstance(dspark_cfg, dict) and (
+            "LingV3ForCausalLMDSparkMLA" in (dspark_cfg.get("architectures") or [])
+        ):
+            updates = dict(dspark_cfg)
+            if (
+                "target_layer_ids" in updates
+                and "dspark_target_layer_ids" not in updates
+            ):
+                updates["dspark_target_layer_ids"] = list(updates["target_layer_ids"])
+            updates.setdefault("enable_confidence_head", True)
+            updates["expert_swiglu_limit_list"] = None
+            updates["share_expert_swiglu_limit_list"] = None
+            hf_config.update(updates)
+            return hf_config
         if initial_architecture == "RadioMBartPrefixForCausalLM" and getattr(
             getattr(hf_config, "decoder", None), "causal_vision_prefix", False
         ):
